@@ -1,12 +1,20 @@
 """Tests for Xthings Cloud lock platform."""
 
+from copy import deepcopy
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
+from freezegun.api import FrozenDateTimeFactory
 import pytest
-from pytest_homeassistant.common import MockConfigEntry, snapshot_platform
+from pytest_homeassistant.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+    snapshot_platform,
+)
 from syrupy.assertion import SnapshotAssertion
 
 from homeassistant.components.lock import DOMAIN as LOCK_DOMAIN, LockService, LockState
+from homeassistant.components.xthings_cloud.const import DEFAULT_SCAN_INTERVAL
 from homeassistant.const import STATE_UNAVAILABLE, Platform, TargetKey
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
@@ -99,3 +107,68 @@ async def test_updating_state(
     state = hass.states.get("lock.front_door_lock")
     assert state is not None
     assert state.state == LockState.UNLOCKED.value
+
+
+async def test_initial_state_from_is_locked(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_api_client: AsyncMock,
+) -> None:
+    """Test the initial state uses is_locked when the device list reports it."""
+    get_device_by_id(mock_api_client, "dev_lock_001")["status"] = {
+        "locked": False,
+        "jammed": False,
+        "is_locked": True,
+        "battery": 85,
+    }
+    with patch("homeassistant.components.xthings_cloud.PLATFORMS", [Platform.LOCK]):
+        await setup_integration(hass, mock_config_entry)
+
+    state = hass.states.get("lock.front_door_lock")
+    assert state is not None
+    assert state.state == LockState.LOCKED.value
+
+
+async def test_poll_keeps_pushed_state(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_api_client: AsyncMock,
+    mock_websocket: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test a poll does not overwrite the lock state from the WebSocket push."""
+    stale_status = {
+        "locked": False,
+        "jammed": False,
+        "is_locked": False,
+        "battery": 85,
+    }
+    get_device_by_id(mock_api_client, "dev_lock_001")["status"] = dict(stale_status)
+    with patch("homeassistant.components.xthings_cloud.PLATFORMS", [Platform.LOCK]):
+        await setup_integration(hass, mock_config_entry)
+
+    state = hass.states.get("lock.front_door_lock")
+    assert state is not None
+    assert state.state == LockState.UNLOCKED.value
+
+    mock_websocket.call_args[1]["on_device_status"](
+        "dev_lock_001", {"locked": True, "jammed": False}
+    )
+    await hass.async_block_till_done()
+    state = hass.states.get("lock.front_door_lock")
+    assert state is not None
+    assert state.state == LockState.LOCKED.value
+
+    mock_api_client.async_get_devices.return_value = deepcopy(
+        mock_api_client.async_get_devices.return_value
+    )
+    get_device_by_id(mock_api_client, "dev_lock_001")["status"] = dict(stale_status)
+
+    freezer.tick(timedelta(seconds=DEFAULT_SCAN_INTERVAL))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert mock_api_client.async_get_devices.call_count == 2
+    state = hass.states.get("lock.front_door_lock")
+    assert state is not None
+    assert state.state == LockState.LOCKED.value

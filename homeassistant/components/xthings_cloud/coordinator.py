@@ -80,7 +80,24 @@ class XthingsCloudCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ) from err
         except XthingsCloudApiError as err:
             raise UpdateFailed(f"Failed to fetch data: {err}") from err
-        return {device["id"]: device for device in devices}
+        data = {device["id"]: device for device in devices}
+        for device_id, device in data.items():
+            if device["type"] == "lock":
+                self._merge_lock_status(device_id, device.setdefault("status", {}))
+        return data
+
+    def _merge_lock_status(self, device_id: str, status: dict[str, Any]) -> None:
+        """Keep the lock state from the WebSocket when polling.
+
+        The lock state in the device list can be stale, so it should not
+        replace state received over the WebSocket.
+        """
+        previous = self.data.get(device_id, {}).get("status", {}) if self.data else {}
+        if previous.get("locked") is not None:
+            status["locked"] = previous["locked"]
+            status["jammed"] = previous.get("jammed")
+        elif isinstance(is_locked := status.get("is_locked"), bool):
+            status["locked"] = is_locked
 
     async def async_start_websocket(self) -> None:
         """Start WebSocket connection."""
